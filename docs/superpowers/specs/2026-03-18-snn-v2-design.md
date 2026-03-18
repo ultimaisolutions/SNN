@@ -45,9 +45,9 @@ The V1 surrogate-gradient notebook (`snn_surrogate_notebook.ipynb`) achieved **9
 ```
 Input (64 pixels, rate-coded, T=25 timesteps)
   → DynamicResistanceSynapse(W₁, p₁, τ_rec₁, τ_fac₁): 64→200
-  → LIFLayer (200 neurons, threshold=1.2, inhibition=0.3)
+  → LIFLayer (200 neurons, threshold=1.2, β=0.85, inhibition=0.3)
   → DynamicResistanceSynapse(W₂, p₂, τ_rec₂, τ_fac₂): 200→10
-  → LIFLayer (10 neurons, threshold=0.6, inhibition=0.8)
+  → LIFLayer (10 neurons, threshold=0.6, β=0.85, inhibition=0.8)
   → Sum output spikes over T → cross-entropy + sparsity loss
   → BPTT with surrogate gradients
 ```
@@ -109,7 +109,7 @@ def forward(self, pre_spikes, training=True, record=False):
     self.avail = self.avail * (1.0 - depletion)
     self.avail = self.avail + (1.0 - self.avail) / self.tau_rec()
 
-    fac_increase = spike_mask * pb * (1.0 - self.fac / 5.0)
+    fac_increase = spike_mask * pb * (1.0 - self.fac / self.fac_cap)
     self.fac = self.fac + fac_increase
     self.fac = self.fac - (self.fac - 1.0) / self.tau_fac()
 
@@ -119,6 +119,12 @@ def forward(self, pre_spikes, training=True, record=False):
 
     return current
 ```
+
+### `__init__` initialization
+In addition to the learnable parameters, `__init__` must initialize:
+- `self.fac_cap = config['fac_cap']` — stored from config for use in forward pass
+- `self._avail_history = []` and `self._fac_history = []` — recording buffers
+- W initialization follows V1's pattern: `torch.abs(torch.randn(n_pre, n_post)) * config['w_init_scale']`, then column-normalize to `config['w_target_sum']`
 
 ### `reset()` method
 Called before each sample's timestep loop. Sets `avail` and `fac` to tensors of 1.0 with same shape as W. Clears `_avail_history` and `_fac_history`.
@@ -161,10 +167,15 @@ def sparsity_loss(synapse, target_sparsity):
 ```
 
 ### Training structure
-- 50 epochs, batch_size=64, sample-by-sample within batch
+- 50 epochs, batch_size=64, sample-by-sample within batch (forward pass is unbatched — one sample at a time, batch loop is external)
 - Before each sample's timestep loop: `syn1.reset()`, `syn2.reset()` + LIF resets
 - After `optimizer.step()`: clamp `W ≥ 0`
 - Grad clipping: `max_norm=1.0` on all parameters
+
+**Note on periodic normalization:** V1 used periodic weight normalization every 200 samples and a w_max=0.5 clamp. The V2 prompt only specifies W ≥ 0 clamping. The sparsity regularization may provide sufficient weight control, but if weights explode during training, re-introduce periodic normalization as a fallback.
+
+### Reproducibility
+Set `torch.manual_seed(config['seed'])` and `np.random.seed(config['seed'])` at the top of Cell 2. Use `train_test_split(..., stratify=y, random_state=config['seed'])` for data split.
 
 ### Per-epoch log format
 
@@ -216,7 +227,10 @@ config = {
     'lr_plasticity': 5e-3,
     'lr_timeconstants': 1e-3,
 
-    # REMOVED: R_min, R_max, r_init, lr, weight_decay
+    # KEPT for backward compat (optimizer uses per-group rates above)
+    'lr': 1e-3,
+
+    # REMOVED: R_min, R_max, r_init (replaced by p_release_init)
 }
 ```
 
