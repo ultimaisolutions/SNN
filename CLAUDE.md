@@ -82,3 +82,32 @@ Input (64 pixels)
 
 ### V2 Hyperparameters (additions to V1 config)
 `p_release_init=0.5`, `tau_rec_init=2.0`, `tau_fac_init=1.5`, `fac_cap=5.0`, `lambda_sparse=0.1`, `target_sparsity_1=0.6`, `target_sparsity_2=0.5`, `lr_weights=1e-3`, `lr_plasticity=5e-3`, `lr_timeconstants=1e-3`
+
+---
+
+## V3 Architecture (R-STDP Learning — No Backpropagation)
+
+The V3 notebook (`snn_v3_notebook.ipynb`) replaces all backpropagation with biologically plausible R-STDP:
+
+```
+Input (64 pixels)
+  → DynamicResistanceSynapse(W₁, fixed p/τ): 64→200
+  → LIFLayer(200 neurons, Heaviside, threshold=1.2 adaptive, inhibition=0.3)
+  → DynamicResistanceSynapse(W₂, fixed p/τ): 200→10
+  → LIFLayer(10 neurons, Heaviside, threshold=0.6, inhibition=0.8)
+  → spike counts → argmax → prediction
+```
+
+### V3 Changes from V2
+1. **No backpropagation** — removed SurrogateSpike, Adam optimizer, cross-entropy loss, gradient clipping
+2. **Unsupervised STDP** on layer 1 — learns feature detectors from spike correlations
+3. **Reward-modulated STDP** on layer 2 — eligibility traces + graded reward signal
+4. **Four stability mechanisms** — multiplicative STDP, weight clamping, synaptic scaling, firing rate homeostasis
+5. **Sample-by-sample training** — no batching, inherently online
+
+### V3 Key Hyperparameters
+`A_plus_1=0.01`, `A_minus_1=0.012`, `lr_stdp_1=0.01`, `A_plus_2=0.005`, `A_minus_2=0.006`, `lr_stdp_2=0.005`, `tau_eligibility=25.0`, `homeostasis_interval=50`, `target_firing_rate=0.1`, `n_epochs=30`
+
+### V3 Success Criteria
+- Primary: Test accuracy > 70%, structured receptive fields, reward-dependent learning (ablation)
+- Secondary: Test accuracy > 80%, ≥180/200 active neurons, sample-efficient learning
