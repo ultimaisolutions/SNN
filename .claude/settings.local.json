@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python build_notebook.py)",
+      "Bash(python -c \":*)",
+      "Bash(python -u -c \":*)"
+    ]
+  }
+}
