@@ -1738,7 +1738,7 @@ git commit -m "feat: complete V2 notebook with MNIST guide, run saver, and updat
 After all tasks are complete, verify:
 
 - [ ] Notebook runs top-to-bottom without errors
-- [ ] All 21 cells present (1 markdown intro + 18 code + 1 markdown MNIST guide + 1 code finalize)
+- [ ] All 21 cells present (1 markdown intro + 19 code + 1 markdown MNIST guide)
 - [ ] Training completes 50 epochs
 - [ ] Test accuracy >= 85% (ideally >= 90%)
 - [ ] p_base histogram shows spread (not a single peak)
