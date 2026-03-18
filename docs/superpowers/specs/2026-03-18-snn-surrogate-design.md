@@ -1,7 +1,9 @@
 # Surrogate-Gradient SNN + Run Saving — Design Spec
 **Date:** 2026-03-18
 **Source prompts:** `snn_surrogate_prompt.md`, `snn_prompt.md`
-**Deliverable:** `snn_surrogate_notebook.ipynb` (19 cells) + `RunSaver` class
+**Deliverable:** `snn_surrogate_notebook.ipynb` (18 cells) + `RunSaver` class
+
+> **Note on RunSaver:** The `RunSaver` class and run-saving Cell 18 are additions not present in either source prompt. They replace the MNIST swap-in guide (now Cell 17, moved from Cell 18) and represent the only structural deviation from the source prompt's 18-cell layout.
 
 ---
 
@@ -20,9 +22,9 @@ The original `snn_notebook.ipynb` (pure bio-plausible STDP + reward modulation) 
 
 ## Goals
 
-- **Primary:** `snn_surrogate_notebook.ipynb` — self-contained Jupyter notebook, 19 cells
+- **Primary:** `snn_surrogate_notebook.ipynb` — self-contained Jupyter notebook, **18 cells**
 - **Success criterion:** ≥60% test accuracy on `sklearn.datasets.load_digits()` (realistic target: 70–85%)
-- **Secondary:** `RunSaver` class — each completed run auto-saves to `runs/YYYY-MM-DD_HH-MM-SS/` with notebook copy, plots, and metrics JSON
+- **Secondary (addition):** `RunSaver` class — each completed run auto-saves to `runs/YYYY-MM-DD_HH-MM-SS/` with notebook copy, plots, and metrics JSON
 - **Constraint:** Forward pass must use real spiking dynamics. PyTorch is used for autograd only — no `nn.Linear`, no framework layers.
 
 ---
@@ -31,7 +33,7 @@ The original `snn_notebook.ipynb` (pure bio-plausible STDP + reward modulation) 
 
 | File | Status | Description |
 |---|---|---|
-| `snn_surrogate_notebook.ipynb` | **New** | 19-cell notebook; does not overwrite original |
+| `snn_surrogate_notebook.ipynb` | **New** | 18-cell notebook; does not overwrite original |
 | `snn_notebook.ipynb` | Preserved | Original STDP version kept for comparison |
 
 ---
@@ -39,9 +41,10 @@ The original `snn_notebook.ipynb` (pure bio-plausible STDP + reward modulation) 
 ## Tech Stack
 
 - Python 3.10+, NumPy (data manipulation), Matplotlib (visualizations), scikit-learn (data loading only)
-- **PyTorch** (autograd engine only — `torch.autograd.Function`, `torch.optim.Adam`, `torch.nn.functional.cross_entropy`)
+- **PyTorch** (`torch.autograd.Function`, `torch.optim.Adam`, `torch.nn.functional.cross_entropy`, `torch.nn` for `Parameter`)
 - `pathlib.Path`, `shutil`, `json`, `datetime` (run saving)
 - Single `.ipynb` — all code inline, no external modules
+- `plt.style.use('seaborn-v0_8-whitegrid')` called once in Cell 2 — applies globally
 
 ---
 
@@ -49,9 +52,9 @@ The original `snn_notebook.ipynb` (pure bio-plausible STDP + reward modulation) 
 
 ```
 Input (64 pixels, rate-coded to spike trains over T=25 timesteps)
-  → ResistanceSynapse(W1, R1): 64→200, stochastic STE gating
+  → ResistanceSynapse(W1, R1_logit): 64→200, stochastic STE gating
   → LIFLayer (200 neurons, threshold=1.2, lateral inhibition=0.3)
-  → ResistanceSynapse(W2, R2): 200→10, stochastic STE gating
+  → ResistanceSynapse(W2, R2_logit): 200→10, stochastic STE gating
   → LIFLayer (10 neurons, threshold=0.6, lateral inhibition=0.8)
   → Sum output spikes over T timesteps → cross-entropy loss
   → BPTT with surrogate gradients
@@ -96,37 +99,80 @@ class SurrogateSpike(torch.autograd.Function):
 
 ### `LIFLayer` (differentiable)
 
-- `V = beta * V + input_current` per timestep
-- Spikes via `SurrogateSpike.apply(V, threshold, surrogate_beta)`
-- Lateral inhibition: subtract `n_firing * inhibition_strength` from non-firing membrane potentials, clamp to 0
-- Reset: `V = V * (1 - spikes)` (differentiable soft reset)
+Lateral inhibition uses the simpler subtraction form:
+
+```python
+class LIFLayer:
+    def step(self, input_current):
+        self.V = self.beta * self.V + input_current
+        spikes = SurrogateSpike.apply(self.V, self.threshold, self.surrogate_beta)
+        # Lateral inhibition: subtract from non-firing neurons only
+        n_firing = spikes.sum()
+        if n_firing > 0:
+            inhibition = n_firing * self.inhibition_strength
+            self.V = torch.where(spikes > 0, self.V,
+                                 torch.clamp(self.V - inhibition, min=0.0))
+        # Differentiable soft reset
+        self.V = self.V * (1.0 - spikes)
+        return spikes
+```
 
 ### `ResistanceSynapse` (STE gating)
 
-**Parameters:**
-- `W`: `torch.nn.Parameter`, shape `(n_pre, n_post)`, initialized `abs(randn) * 0.08`, column-normalized to `target_sum=2.0`
-- `R_logit`: `torch.nn.Parameter`, unconstrained; `R = R_min + (R_max - R_min) * sigmoid(R_logit)`
+**Parameters — stored as `torch.nn.Parameter` inside a plain Python class (not `nn.Module`):**
 
-**Training forward (STE trick):**
 ```python
-gate_prob = 1.0 - R
-gate_sample = (torch.rand_like(R) < gate_prob).float()
-gate = gate_sample - gate_prob.detach() + gate_prob  # STE
-current = (pre_spikes.unsqueeze(-1) * W * gate).sum(dim=0)
+class ResistanceSynapse:
+    def __init__(self, n_pre, n_post, config):
+        W_init = torch.abs(torch.randn(n_pre, n_post)) * config['w_init_scale']
+        # Column-normalize to target_sum (initial only)
+        col_sums = W_init.sum(dim=0, keepdim=True).clamp(min=1e-8)
+        W_init = W_init / col_sums * config['w_target_sum']
+        self.W = torch.nn.Parameter(W_init)
+
+        # R parameterized via logit so sigmoid maps to [R_min, R_max]
+        # Inverse: R_logit = log((r_init - R_min) / (R_max - r_init))
+        r, lo, hi = config['r_init'], config['R_min'], config['R_max']
+        logit_init = torch.full((n_pre, n_post),
+                                float(torch.log(torch.tensor((r - lo) / (hi - r)))))
+        self.R_logit = torch.nn.Parameter(logit_init)
+
+    def R(self, config):
+        return config['R_min'] + (config['R_max'] - config['R_min']) * torch.sigmoid(self.R_logit)
+
+    def forward_train(self, pre_spikes, config):
+        R = self.R(config)
+        gate_prob = 1.0 - R
+        gate_sample = (torch.rand_like(R) < gate_prob).float()
+        gate = gate_sample - gate_prob.detach() + gate_prob  # STE
+        return (pre_spikes.unsqueeze(-1) * self.W * gate).sum(dim=0)
+
+    def forward_eval(self, pre_spikes, config):
+        gate = 1.0 - self.R(config)
+        return (pre_spikes.unsqueeze(-1) * self.W * gate).sum(dim=0)
 ```
 
-**Eval forward (deterministic):**
+**Optimizer and weight clamp:**
+
 ```python
-gate = 1.0 - R
-current = (pre_spikes.unsqueeze(-1) * W * gate).sum(dim=0)
+# All four learnable tensors passed as a flat list
+optimizer = torch.optim.Adam(
+    [snn.syn1.W, snn.syn1.R_logit, snn.syn2.W, snn.syn2.R_logit],
+    lr=config['lr']
+)
+
+# After optimizer.step(), keep weights non-negative
+with torch.no_grad():
+    snn.syn1.W.clamp_(min=0.0)
+    snn.syn2.W.clamp_(min=0.0)
 ```
 
 ### `ResistanceSNN`
 
 - Composes two `ResistanceSynapse` + `LIFLayer` pairs
-- `forward(spike_trains)`: processes T timesteps, returns `output_spike_counts` (shape: 10)
-- `predict(image)`: rate-encode → forward → argmax
-- `evaluate(X, y)`: accuracy on dataset
+- `forward(spike_trains, config, training=True)`: processes T timesteps, returns `output_spike_counts` (shape: 10)
+- `predict(image, config)`: rate-encode → forward(training=False) → argmax
+- `evaluate(X, y, config)`: accuracy on dataset
 
 ---
 
@@ -136,23 +182,18 @@ current = (pre_spikes.unsqueeze(-1) * W * gate).sum(dim=0)
 # Per sample
 loss = F.cross_entropy(output_spike_counts.unsqueeze(0), label.unsqueeze(0))
 
-# Optimizer
-optimizer = torch.optim.Adam([W1, R1_logit, W2, R2_logit], lr=1e-3)
-
 # Gradient clipping (BPTT stability)
-torch.nn.utils.clip_grad_norm_([W1, R1_logit, W2, R2_logit], max_norm=1.0)
-
-# Keep weights non-negative
-with torch.no_grad():
-    W1.clamp_(min=0.0)
-    W2.clamp_(min=0.0)
+torch.nn.utils.clip_grad_norm_(
+    [snn.syn1.W, snn.syn1.R_logit, snn.syn2.W, snn.syn2.R_logit],
+    max_norm=config['grad_clip']
+)
 ```
 
 ---
 
 ## Training Loop
 
-Single phase, 50 epochs, batch_size=64. Per epoch: accumulate losses, compute train/test accuracy, log mean R1/R2. Capture total training time with `time` module.
+Single phase, `n_epochs=50`, `batch_size=64`. Per epoch: accumulate batch losses, compute train/test accuracy, log mean R1/R2. Capture total training time with `time` module.
 
 ---
 
@@ -184,11 +225,11 @@ config = {
 }
 ```
 
-Reproducibility: `torch.manual_seed(42)` + `np.random.seed(42)` + `train_test_split(..., stratify=y, random_state=42)`.
+Reproducibility: `torch.manual_seed(42)` + `np.random.seed(42)` at top of Cell 2. `train_test_split(..., stratify=y, random_state=42)`. Normalize pixel values: `X / 16.0`.
 
 ---
 
-## RunSaver Class
+## RunSaver Class (addition — not in source prompt)
 
 Defined in Cell 2, initialized as `run_saver = RunSaver()` immediately after config.
 
@@ -251,36 +292,36 @@ runs/
   "final_test_accuracy": 0.782,
   "final_train_accuracy": 0.814,
   "training_time_seconds": 342.5,
-  "config": { "T": 25, "n_hidden": 200, "..." : "..." },
-  "train_accuracies": [0.12, 0.34, "..."],
-  "test_accuracies": [0.11, 0.31, "..."],
-  "losses": [2.31, 1.85, "..."],
-  "mean_r1_per_epoch": [0.30, 0.28, "..."],
-  "mean_r2_per_epoch": [0.30, 0.27, "..."]
+  "config": { "T": 25, "n_hidden": 200 },
+  "train_accuracies": [0.12, 0.34],
+  "test_accuracies": [0.11, 0.31],
+  "losses": [2.31, 1.85],
+  "mean_r1_per_epoch": [0.30, 0.28],
+  "mean_r2_per_epoch": [0.30, 0.27]
 }
 ```
 
 ---
 
-## 19-Cell Notebook Structure
+## 18-Cell Notebook Structure
 
 | Cell | Type | Content | `run_saver.save_figure` call |
 |---|---|---|---|
 | 1 | markdown | Intro — bio-machine hybrid, surrogate gradients theory | — |
-| 2 | code | Imports + config + `RunSaver` class + `run_saver = RunSaver()` | — |
+| 2 | code | Imports + `plt.style.use('seaborn-v0_8-whitegrid')` + config + `RunSaver` class + `run_saver = RunSaver()` | — |
 | 3 | code | Data loading, normalize `/16.0`, stratified split | — |
-| 4 | code | `rate_encode()` + raster demo plot | `save_figure(fig, "04_rate_coding_raster")` |
+| 4 | code | `rate_encode()` → torch tensors + raster demo plot | `save_figure(fig, "04_rate_coding_raster")` |
 | 5 | code | `SurrogateSpike` + `LIFLayer` + membrane charge-fire-reset demo | `save_figure(fig, "05_lif_demo")` |
 | 6 | code | `ResistanceSynapse` (STE) + sanity checks | `save_figure(fig, "06_resistance_synapse")` |
 | 7 | code | Surrogate gradient curve vs Heaviside visualization | `save_figure(fig, "07_surrogate_gradient_curve")` |
 | 8 | code | Loss function + optimizer setup (no figure) | — |
 | 9 | code | `ResistanceSNN` class — `forward()`, `predict()`, `evaluate()` (no figure) | — |
-| 10 | code | Training loop — 50 epochs; save `W1_initial` before loop; live logging | `save_figure(fig, "10_training_progress")` |
+| 10 | code | Training loop — 50 epochs; save `W1_initial` before loop; live per-epoch print logging (no figure) | — |
 | 11 | code | Results summary + accuracy plot | `save_figure(fig, "11_accuracy_plot")` |
-| 12 | code | Viz 1 — loss + train/test accuracy + R1/R2 means vs epoch | `save_figure(fig, "12_viz1_training_curves")` |
-| 13 | code | Viz 2 — W1 receptive fields: init vs trained (2 grids) | `save_figure(fig, "13_viz2_receptive_fields")` |
-| 14 | code | Viz 3 (R1/R2 heatmaps) + Viz 4 (output spike rasters) | `save_figure(fig, "14_viz3_...")`, `save_figure(fig, "14_viz4_...")` |
-| 15 | code | Viz 5 (confusion matrix) + Viz 6 (per-digit R2 profiles) | `save_figure(fig, "15_viz5_...")`, `save_figure(fig, "15_viz6_...")` |
+| 12 | code | Viz 1 — 3 subplots: (1) loss vs epoch, (2) train+test accuracy vs epoch, (3) R1/R2 means vs epoch | `save_figure(fig, "12_viz1_training_curves")` |
+| 13 | code | Viz 2 — W1 receptive fields: init vs trained (2 grids, RdBu colormap) | `save_figure(fig, "13_viz2_receptive_fields")` |
+| 14 | code | Viz 3 (R1/R2 heatmaps) + Viz 4 (output spike rasters per digit) | `save_figure(fig3, "14_viz3_resistance_heatmaps")`, `save_figure(fig4, "14_viz4_spike_rasters")` |
+| 15 | code | Viz 5 (confusion matrix) + Viz 6 (per-digit R2 profiles) | `save_figure(fig5, "15_viz5_confusion_matrix")`, `save_figure(fig6, "15_viz6_per_digit_r2")` |
 | 16 | code | Viz 7 — single sample: input image, rate raster, hidden raster, output bar | `save_figure(fig, "16_viz7_pipeline_walkthrough")` |
 | 17 | markdown | MNIST swap-in guide | — |
 | 18 | code | `run_saver.finalize(metrics_dict)` — writes metrics.json + copies notebook | — |
@@ -289,10 +330,11 @@ runs/
 
 ## Visualizations
 
-- **Cell 7 (new):** Side-by-side plot: left = Heaviside step function, right = fast sigmoid surrogate gradient `1/(1 + beta*|V-θ|)²`. Annotate sharpness with beta=25.
-- **Cell 10:** Per-epoch loss curve printed inline during training (tqdm or print). After loop: loss-over-epochs figure.
-- **Cell 12 (Viz 1):** Two subplots — (1) train+test accuracy vs epoch; (2) mean R1 and R2 vs epoch. Single training phase — no boundary line.
-- **Cell 13 (Viz 2):** Two 10×10 grids of W1 columns reshaped to 8×8. Left: before training (random init). Right: after training (should show digit/stroke features). Diverging colormap (RdBu or coolwarm).
+- **Cell 2:** `plt.style.use('seaborn-v0_8-whitegrid')` called once — applies globally.
+- **Cell 7 (new):** Side-by-side plot: left = Heaviside step function (forward), right = fast sigmoid surrogate gradient `1/(1 + beta*|V-θ|)²` (backward). Annotate with `beta=25`.
+- **Cell 10:** Live per-epoch print only (loss, train acc, test acc, mean R1, mean R2). No figure. All training curve charts produced in Cell 12.
+- **Cell 12 (Viz 1):** Three subplots — (1) loss vs epoch; (2) train + test accuracy vs epoch; (3) mean R1 and mean R2 vs epoch. Single training phase — no boundary line.
+- **Cell 13 (Viz 2):** Two 10×10 grids of W1 columns reshaped to 8×8 (parametrize `img_shape=(8,8)` for MNIST compatibility). Left: before training (random init). Right: after training. Diverging colormap (RdBu or coolwarm).
 - **Cells 14–16:** Same specs as original notebook (resistance heatmaps, spike rasters, confusion matrix, per-digit R2 profiles, single-sample pipeline walkthrough).
 
 ---
@@ -302,12 +344,6 @@ runs/
 | Failure | Symptom | Fix |
 |---|---|---|
 | Vanishing surrogate gradients | Loss stalls after epoch 1–2 | Increase `surrogate_beta` or reduce threshold |
-| Exploding BPTT gradients | Loss → NaN | Gradient clipping (`max_norm=1.0`) |
+| Exploding BPTT gradients | Loss → NaN | Gradient clipping (`max_norm=grad_clip`) |
 | All-zero output spikes | Accuracy ~10%, no convergence | Lower `threshold_output` or increase W2 init scale |
-| R → R_min everywhere | Resistance collapses | Weight decay on R_logit or check STE implementation |
-
----
-
-## Reproducibility
-
-`torch.manual_seed(42)` + `np.random.seed(42)` at top of Cell 2. `train_test_split(..., stratify=y, random_state=42)`. Normalize pixel values: `X / 16.0`.
+| R → R_min everywhere | Resistance collapses | Check STE formula; add `weight_decay` to R_logit |
