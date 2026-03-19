@@ -3,7 +3,10 @@
     "allow": [
       "Bash(python build_notebook.py)",
       "Bash(python -c \":*)",
-      "Bash(python -u -c \":*)"
+      "Bash(python -u -c \":*)",
+      "Bash(where python:*)",
+      "Bash(jupyter kernelspec:*)",
+      "Bash(conda activate:*)"
     ]
   }
 }
