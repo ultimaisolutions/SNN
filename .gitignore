@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Datasets (downloaded at runtime)
+data/
+
+# Orchestrator (Karpathy loop) live working files
+# The orchestrator rewrites these every experiment.
+# train.py.best is the canonical committed version.
+train.py
+concept_genome.json
+
+# Experiment artifacts written by the orchestrator
+checkpoints/
+logs/
+results/
+archive/
+
+# Dated experiment snapshots (e.g. 16-04-2026/)
+[0-3][0-9]-[0-1][0-9]-[0-9][0-9][0-9][0-9]/
+
+# Run artifacts (historical tracked runs remain; new ones ignored)
+runs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
